@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-def find_pulleys(bw, min_r=8, max_r_frac=0.25, min_fill=0.85):
+def find_pulleys(bw, min_r=8, max_r_frac=0.25, min_fill=0.85, tmask=None):
     H, W = bw.shape
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -13,13 +13,15 @@ def find_pulleys(bw, min_r=8, max_r_frac=0.25, min_fill=0.85):
             continue
         (cx, cy), r = cv2.minEnclosingCircle(c)
         if r <= max_r_frac * min(H, W) and a / (np.pi * r * r) >= min_fill:
+            if _mostly_text(tmask, cx - r, cy - r, 2 * r, 2 * r):
+                continue
             out.append({"center": (float(cx), float(cy)), "r": float(r)})
     return out
 
-def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.02, min_extent=0.9):
+def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.02, min_extent=0.9, tmask=None):
     H, W = bw.shape
-    min_area=min_area_frac * H * W
-    min_side=min_side_frac * min(H, W)
+    min_area = min_area_frac * H * W
+    min_side = min_side_frac * min(H, W)
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     blocks = []
@@ -29,6 +31,8 @@ def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.02, min_extent=0.9):
             continue
         x, y, w, h = cv2.boundingRect(c)
         if min(w, h) < min_side or area / (w * h) < min_extent:
+            continue
+        if _mostly_text(tmask, x, y, w, h):
             continue
         (_, _), (rw, rh), _ = cv2.minAreaRect(c)
         if min(rw, rh) / max(rw, rh, 1) < 0.2:
@@ -120,7 +124,7 @@ def trace_shaft(bw, head, circles=(), max_len=3000, gap=2, half=3, margin=3):
             r = q + n * off
             xx, yy = int(round(r[0])), int(round(r[1]))
             if not (0 <= yy < h and 0 <= xx < w):
-                return centers[-1], _shaft_dir(centers, d)
+                return centers[-1], _fit_dir(centers, d)
             if bw[yy, xx] > 0:
                 hits.append(off)
         if hits:
@@ -134,7 +138,27 @@ def trace_shaft(bw, head, circles=(), max_len=3000, gap=2, half=3, margin=3):
             p = q; miss += 1
             if miss > gap:
                 break
-    return centers[-1], _shaft_dir(centers, d)
+    return centers[-1], _fit_dir(centers, d)
+
+def _mostly_text(tmask, x, y, w, h, frac=0.5):
+    if tmask is None:
+        return False
+    x, y = max(int(x), 0), max(int(y), 0)
+    patch = tmask[y:y + int(h), x:x + int(w)]
+    return patch.size > 0 and (patch > 0).mean() > frac
+
+def _fit_dir(centers, fallback, trim=3):
+    pts = np.array(centers, float)
+    if len(pts) > 2 * trim + 4:
+        pts = pts[trim:-trim]
+    if len(pts) < 6:
+        return _shaft_dir(centers, fallback)
+    vx, vy, _, _ = cv2.fitLine(pts.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+    v = np.array([vx, vy], float)
+    if v @ (pts[0] - pts[-1]) < 0:
+        v = -v
+    return v
+
 
 def _shaft_dir(centers, fallback):
     pts = np.array(centers, float)
