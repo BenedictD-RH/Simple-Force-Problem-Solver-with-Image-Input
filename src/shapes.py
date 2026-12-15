@@ -1,4 +1,7 @@
-import cv2, numpy as np
+
+import cv2
+import numpy as np
+
 
 def find_circles(gray):
     c = cv2.HoughCircles(cv2.medianBlur(gray, 5), cv2.HOUGH_GRADIENT,
@@ -6,22 +9,19 @@ def find_circles(gray):
                          minRadius=10, maxRadius=80)
     return [] if c is None else [tuple(x) for x in c[0]]
 
-def find_blocks(bw, min_area=100, min_extent=0.9, min_side=20):
+def find_blocks(bw, min_area=800, min_extent=0.9, min_side=20):
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-
     blocks = []
     for c in cnts:
         area = cv2.contourArea(c)
         if area < min_area:
             continue
         x, y, w, h = cv2.boundingRect(c)
-        if min(w, h) < min_side:
-            continue
-        if area / (w * h) < min_extent:         
+        if min(w, h) < min_side or area / (w * h) < min_extent:
             continue
         (_, _), (rw, rh), _ = cv2.minAreaRect(c)
-        if min(rw, rh) / max(rw, rh, 1) < 0.2: 
+        if min(rw, rh) / max(rw, rh, 1) < 0.2:
             continue
         blocks.append((x, y, w, h))
     return blocks
@@ -29,30 +29,89 @@ def find_blocks(bw, min_area=100, min_extent=0.9, min_side=20):
 def find_lines(bw, min_len=25):
     segs = cv2.HoughLinesP(bw, 1, np.pi / 360, threshold=30,
                            minLineLength=min_len, maxLineGap=4)
-    return [] if segs is None else [tuple(s) for s in segs]
+    return [] if segs is None else [tuple(map(int, s)) for s in np.asarray(segs).reshape(-1, 4)]
 
-def find_arrowheads(bw, min_area=20, max_area=500):
-    cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+def stroke_width(bw):
+    dt = cv2.distanceTransform(bw, cv2.DIST_L2, 3)
+    vals = dt[(dt > 0.5) & (dt < 3)]
+    return 2 * np.median(vals) if vals.size else 2.0
+
+def find_arrowheads(bw, tmask=None, k=None, min_area=20, max_area=400,
+                    min_fill=0.65, max_march=8):
+    work = bw.copy()
+    if tmask is not None:
+        work[tmask > 0] = 0
+    if k is None:
+        k = int(round(stroke_width(bw))) + 2
+        k += (k % 2 == 0)
+    core = cv2.morphologyEx(work, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    cnts, _ = cv2.findContours(core, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     heads = []
     for c in cnts:
         area = cv2.contourArea(c)
         if not (min_area < area < max_area):
             continue
-        hull = cv2.convexHull(c)
-        if area / max(cv2.contourArea(hull), 1) < 0.85:
+        tri_area, _ = cv2.minEnclosingTriangle(c)
+        if tri_area <= 0 or area / tri_area < min_fill:
             continue
-        tri_area, tri = cv2.minEnclosingTriangle(hull)
-        if tri_area <= 0 or area / tri_area < 0.7:
-            continue
-        pts = tri.reshape(3, 2)
-        angs = []
-        for i in range(3):
-            a, b, c2 = pts[i], pts[(i + 1) % 3], pts[(i + 2) % 3]
-            v1, v2 = b - a, c2 - a
-            cosang = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9)
-            angs.append(np.degrees(np.arccos(np.clip(cosang, -1, 1))))
-        ti = int(np.argmin(angs))
-        tip = pts[ti].astype(float)
-        base = np.delete(pts, ti, axis=0).mean(axis=0)
-        heads.append({"tip": tip, "base": base, "contour": c})
+        m = np.zeros_like(bw); cv2.drawContours(m, [c], -1, 255, -1)
+        ys, xs = np.nonzero(m)
+        P = np.column_stack([xs, ys]).astype(float)
+        cen = P.mean(0)
+        _, _, vt = np.linalg.svd(P - cen, full_matrices=False)
+        ax = vt[0]
+        proj = (P - cen) @ ax
+        lo, hi = proj.min(), proj.max(); span = hi - lo
+
+        def width(sel):
+            q = (P[sel] - cen) @ vt[1]
+            return q.max() - q.min() if sel.any() else 0
+        d = ax if width(proj > hi - 0.25 * span) < width(proj < lo + 0.25 * span) else -ax
+        pd = (P - cen) @ d
+        tip = cen + d * pd.max()
+        base = cen + d * pd.min()
+        for _ in range(max_march):
+            nxt = tip + d
+            x, y = int(round(nxt[0])), int(round(nxt[1]))
+            if 0 <= y < bw.shape[0] and 0 <= x < bw.shape[1] and bw[y, x] > 0:
+                tip = nxt
+            else:
+                break
+        heads.append({"tip": tip, "base": base, "dir": d, "contour": c})
     return heads
+
+def trace_shaft(bw, head, max_len=3000, gap=2, half=3):
+    d = head["dir"].copy(); h, w = bw.shape
+    p = head["base"].copy(); centers = [p.copy()]; miss = 0
+    for _ in range(max_len):
+        n = np.array([-d[1], d[0]])
+        q = p - d
+        hits = []
+        for off in range(-half, half + 1):
+            r = q + n * off
+            xx, yy = int(round(r[0])), int(round(r[1]))
+            if not (0 <= yy < h and 0 <= xx < w):
+                return centers[-1], _shaft_dir(centers, d)
+            if bw[yy, xx] > 0:
+                hits.append(off)
+        if hits:
+            off = min(hits, key=abs)
+            run = [o for o in hits if abs(o - off) <= 3]
+            q = q + n * float(np.mean(run)) * 0.5
+            p = q; centers.append(p.copy()); miss = 0
+            if len(centers) > 12:
+                d = _shaft_dir(centers[-12:], d)
+        else:
+            p = q; miss += 1
+            if miss > gap:
+                break
+    return centers[-1], _shaft_dir(centers, d)
+
+def _shaft_dir(centers, fallback):
+    pts = np.array(centers, float)
+    if len(pts) < 6:
+        return fallback
+    v = pts[0] - pts[-1] 
+    L = np.linalg.norm(v)
+    return v / L if L > 1e-6 else fallback
