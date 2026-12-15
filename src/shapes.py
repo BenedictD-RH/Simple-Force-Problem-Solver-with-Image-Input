@@ -9,7 +9,10 @@ def find_circles(gray):
                          minRadius=10, maxRadius=80)
     return [] if c is None else [tuple(x) for x in c[0]]
 
-def find_blocks(bw, min_area=800, min_extent=0.9, min_side=20):
+def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.04, min_extent=0.9):
+    H, W = bw.shape
+    min_area=min_area_frac * H * W,
+    min_side=min_side_frac * min(H, W)
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     blocks = []
