@@ -2,16 +2,23 @@
 import cv2
 import numpy as np
 
-
-def find_circles(gray):
-    c = cv2.HoughCircles(cv2.medianBlur(gray, 5), cv2.HOUGH_GRADIENT,
-                         dp=1.2, minDist=30, param1=120, param2=35,
-                         minRadius=10, maxRadius=80)
-    return [] if c is None else [tuple(x) for x in c[0]]
-
-def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.04, min_extent=0.9):
+def find_pulleys(bw, min_r=8, max_r_frac=0.25, min_fill=0.85):
     H, W = bw.shape
-    min_area=min_area_frac * H * W,
+    closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    out = []
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a < np.pi * min_r ** 2:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        if r <= max_r_frac * min(H, W) and a / (np.pi * r * r) >= min_fill:
+            out.append({"center": (float(cx), float(cy)), "r": float(r)})
+    return out
+
+def find_blocks(bw, min_area_frac=0.002, min_side_frac=0.02, min_extent=0.9):
+    H, W = bw.shape
+    min_area=min_area_frac * H * W
     min_side=min_side_frac * min(H, W)
     closed = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     cnts, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -84,12 +91,30 @@ def find_arrowheads(bw, tmask=None, k=None, min_area=20, max_area=400,
         heads.append({"tip": tip, "base": base, "dir": d, "contour": c})
     return heads
 
-def trace_shaft(bw, head, max_len=3000, gap=2, half=3):
+def find_arrowheads_multiscale(bw, tmask=None, circles=(), ks=(3, 5, 7), min_shaft=25):
+    cands = []
+    for k in ks:
+        for h in find_arrowheads(bw, tmask, k=k):
+            tail, _ = trace_shaft(bw, h, circles=circles)
+            cands.append((float(np.linalg.norm(tail - h["tip"])), h))
+    kept = []
+    for L, h in sorted(cands, key=lambda t: -t[0]):        # longest shaft first
+        if L < min_shaft:
+            continue
+        if any(np.linalg.norm(h["tip"] - k["tip"]) < 8 for k in kept):   # same head at another scale
+            continue
+        kept.append(h)
+    return kept
+    
+def trace_shaft(bw, head, circles=(), max_len=3000, gap=2, half=3, margin=3):
     d = head["dir"].copy(); h, w = bw.shape
     p = head["base"].copy(); centers = [p.copy()]; miss = 0
     for _ in range(max_len):
         n = np.array([-d[1], d[0]])
         q = p - d
+        if any(np.hypot(q[0] - c["center"][0], q[1] - c["center"][1]) < c["r"] + margin
+                for c in circles):
+            break
         hits = []
         for off in range(-half, half + 1):
             r = q + n * off
